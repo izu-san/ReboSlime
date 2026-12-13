@@ -1,202 +1,185 @@
+#!/usr/bin/env python3
+"""ReboSlime (Linux fork): Rebocap -> SlimeVR Server.
+
+Receives the 24 solved joint rotations from the Rebocap host over the official
+WebSocket SDK (port 7690) and forwards the selected joints to SlimeVR Server as
+IMU trackers over the SlimeVR UDP protocol. SlimeVR then solves positions itself.
+
+The Linux SDK lives in vendor/rebocap_ws_sdk (see fetch-sdk.sh).
+"""
+import argparse
 import json
+import os
 import socket
-import time
 import struct
-import signal
-from libs.inputimeout import inputimeout, TimeoutOccurred
-from libs.rebocap import rebocap_ws_sdk
-from rich.console import Console
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "vendor"))
+import rebocap_ws_sdk  # noqa: E402
+
+CONFIG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
+VERSION = CONFIG["version"]
+FW_STRING = "ReboSlime"
+MAC = b"RBSLM1"
 
 
-CONFIG = json.load(open('config.json'))
-VERSION = CONFIG['version']
-REBOCAP_COUNT = 8
-SLIME_IP = CONFIG['slime_ip']  # SlimeVR Server
-SLIME_PORT = CONFIG['slime_port']  # SlimeVR Server
-# SlimeVR packet frequency. Keep below 300 (above 300 has weird behavior)
-TPS = CONFIG['tps']
-ZERO_QUAT = [1, 0, 0, 0]
-ALL_CONNECTED = False
-PACKET_COUNTER = 0
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sdk = None
-global_quats = []
-
-# 姿态数据回调
+def log(*a):
+    print(time.strftime("[%H:%M:%S]"), *a, flush=True)
 
 
-def pose_msg_callback(self: rebocap_ws_sdk.RebocapWsSdk, tran: list, pose24: list, static_index: int, ts: float):
-    for i in range(24):
-        if i in CONFIG["imus"][str(REBOCAP_COUNT)]:
-            update_imu_quat(i, pose24[i][0], - pose24[i][1],
-                            pose24[i][2], pose24[i][3])
-            # if i == 10:
-            #     console.log(rebocap_ws_sdk.REBOCAP_JOINT_NAMES[i], ["%.5f" % num for num in pose24[i]])
-            # console.log(rebocap_ws_sdk.REBOCAP_JOINT_NAMES[i], ["%.5f" % num for num in pose24[i]])
-            # time.sleep(0.1)
+class SlimeLink:
+    """Minimal SlimeVR UDP client: one device with several IMU sensors."""
+
+    def __init__(self, host, port, ids):
+        self.addr = (host, port)
+        self.ids = ids
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(0.5)
+        self.counter = 0
+        self.lock = threading.Lock()
+        self.connected = threading.Event()
+        self.last_rx = 0.0
+        threading.Thread(target=self._rx_loop, daemon=True).start()
+
+    def _send(self, header, payload=b""):
+        with self.lock:
+            pkt = struct.pack(">IQ", header, self.counter) + payload
+            self.counter += 1
+            try:
+                self.sock.sendto(pkt, self.addr)
+            except OSError:
+                pass
+
+    def handshake(self):
+        p = struct.pack(">IIIIIII", 0, 0, 0, 0, 0, 0, 0)  # board, imu, mcu, imu info x3, build
+        fw = FW_STRING.encode()
+        p += struct.pack("B", len(fw)) + fw + MAC
+        self._send(3, p)
+
+    def add_sensors(self):
+        for sid in self.ids:
+            for _ in range(3):  # UDP: resend to be safe
+                self._send(15, struct.pack("BBB", sid, 1, 0))  # id, status 1=OK, type
+
+    def rotation(self, sid, qx, qy, qz, qw):
+        self._send(17, struct.pack(">BBffffB", sid, 1, qx, qy, qz, qw, 0))
+
+    def _rx_loop(self):
+        while True:
+            try:
+                data, _ = self.sock.recvfrom(256)
+            except (socket.timeout, OSError):
+                continue
+            self.last_rx = time.monotonic()
+            if data[:1] == b"\x03" and b"Hey OVR" in data:
+                if not self.connected.is_set():
+                    log("SlimeVR Server が応答しました")
+                    self.connected.set()
+                    self.add_sensors()
+                continue
+            if len(data) < 4:
+                continue
+            ptype = struct.unpack(">I", data[:4])[0]
+            if ptype == 10:  # ping: echo back the ping id
+                with self.lock:
+                    try:
+                        self.sock.sendto(data, self.addr)
+                    except OSError:
+                        pass
+            elif ptype == 1:  # heartbeat
+                self._send(0)
+
+    def ensure_connected(self):
+        """Handshake until SlimeVR answers; re-handshake if it goes silent."""
+        if self.connected.is_set() and time.monotonic() - self.last_rx > 5:
+            log("SlimeVR Server からの応答が途切れました。再接続します")
+            self.connected.clear()
+        if not self.connected.is_set():
+            self.handshake()
 
 
-# 异常断开，这里处理重连或报错
-def exception_close_callback(self: rebocap_ws_sdk.RebocapWsSdk):
-    global sdk
+def main():
+    ap = argparse.ArgumentParser(description="Rebocap -> SlimeVR bridge")
+    ap.add_argument("-n", "--points", default="8", choices=sorted(CONFIG["imus"], key=int),
+                    help="Rebocap の装着点数（既定: 8）")
+    ap.add_argument("--rebocap-host", default="127.0.0.1")
+    ap.add_argument("--rebocap-port", type=int, default=7690)
+    ap.add_argument("--slime-host", default=CONFIG["slime_ip"])
+    ap.add_argument("--slime-port", type=int, default=CONFIG["slime_port"])
+    args = ap.parse_args()
+
+    ids = CONFIG["imus"][args.points]
+    names = [rebocap_ws_sdk.REBOCAP_JOINT_NAMES[i] for i in ids]
+    log(f"ReboSlime v{VERSION} (Linux)  {args.points} 点モード: " + ", ".join(f"{i}={n}" for i, n in zip(ids, names)))
+
+    slime = SlimeLink(args.slime_host, args.slime_port, ids)
+    state = {"closed": threading.Event(), "frames": 0}
+
+    def on_pose(sdk, trans, pose24, static_index, ts):
+        state["frames"] += 1
+        if not slime.connected.is_set():
+            return
+        for i in ids:
+            x, y, z, w = pose24[i]
+            # Same axis mapping as upstream ReboSlime (Unity coords -> SlimeVR).
+            slime.rotation(i, x, -z, -y, w)
+
+    def on_close(sdk):
+        state["closed"].set()
+
+    sdk = None
+    last_report = time.monotonic()
+    warned_no_pose = False
     try:
-        sdk.close()
-        init_rebocap_ws()
-    except:
-        print("exception_close_callback")
+        while True:
+            if sdk is None:
+                sdk = rebocap_ws_sdk.RebocapWsSdk(rebocap_ws_sdk.CoordinateType.UnityCoordinate,
+                                                  use_global_rotation=True)
+                sdk.set_pose_msg_callback(on_pose)
+                sdk.set_exception_close_callback(on_close)
+                state["closed"].clear()
+                ret = sdk.open(args.rebocap_port, host=args.rebocap_host, name="reboslime", uid=0)
+                if ret != 0:
+                    msg = {1: "接続状態エラー", 2: "接続失敗（Rebocap は起動している？）", 3: "認証失敗"}.get(ret, ret)
+                    log(f"Rebocap に接続できません: {msg}。3秒後に再試行します")
+                    sdk.close()
+                    sdk = None
+                    time.sleep(3)
+                    continue
+                log(f"Rebocap に接続しました（{args.rebocap_host}:{args.rebocap_port}）")
+                last_report = time.monotonic()
+                warned_no_pose = False
 
+            if state["closed"].is_set():
+                log("Rebocap との接続が切れました。再接続します")
+                sdk.close()
+                sdk = None
+                time.sleep(1)
+                continue
 
-def init_rebocap_ws():
-    global sdk
-    # 初始化sdk
-    sdk = rebocap_ws_sdk.RebocapWsSdk(coordinate_type=rebocap_ws_sdk.CoordinateType.UnityCoordinate, use_global_rotation=True)
-    # 设置姿态回调
-    sdk.set_pose_msg_callback(pose_msg_callback)
-    # 设置异常断开回调
-    sdk.set_exception_close_callback(exception_close_callback)
-    # 开始连接
-    open_ret = sdk.open(7690)
-    # 检查连接状态
-    if open_ret == 0:
-        console.print("Rebocap 客户端连接成功！")
-    else:
-        console.print("Rebocap 客户端连接失败！", open_ret)
-        if open_ret == 1:
-            console.print("Rebocap 客户端连接状态错误！")
-        elif open_ret == 2:
-            console.print("Rebocap 客户端连接失败！")
-        elif open_ret == 3:
-            console.print("Rebocap 客户端认证失败！")
-        else:
-            console.print("未知错误！代码：", open_ret)
-        exit(1)
+            slime.ensure_connected()
 
-
-def build_handshake():
-    fw_string = "ReboSlime"
-    buffer = b'\x00\x00\x00\x03'  # packet 3 header
-    buffer += struct.pack('>Q', PACKET_COUNTER)  # packet counter
-    buffer += struct.pack('>I', 0)  # board ID
-    buffer += struct.pack('>I', 0)  # IMU type
-    buffer += struct.pack('>I', 0)  # MCU type
-    buffer += struct.pack('>III', 0, 0, 0)  # IMU info
-    buffer += struct.pack('>I', 0)  # Build
-    buffer += struct.pack('B', len(fw_string))  # length of fw string
-    buffer += struct.pack(str(len(fw_string)) + 's',
-                          fw_string.encode('UTF-8'))  # fw string
-    # MAC address (just using a placeholder of 31:31:31:31:31:31 for now)
-    buffer += struct.pack('6s', '111111'.encode('UTF-8'))
-    buffer += struct.pack('B', 255)
-    return buffer
-
-
-def add_imu(id):
-    global PACKET_COUNTER
-    buffer = b'\x00\x00\x00\x0f'  # packet 15 header
-    buffer += struct.pack('>Q', PACKET_COUNTER)  # packet counter
-    # tracker id (shown as IMU Tracker #x in SlimeVR)
-    buffer += struct.pack('B', id)
-    buffer += struct.pack('B', 0)  # sensor status
-    buffer += struct.pack('B', 0)  # sensor type
-    sock.sendto(buffer, (SLIME_IP, SLIME_PORT))
-    # print("Add IMU: " + str(trackerID))
-    PACKET_COUNTER += 1
-
-
-def add_imus(ids):
-    for id in ids:
-        # slimevr has been missing "add IMU" packets so we just send em 3 times to make sure they get thru
-        for z in range(3):
-            add_imu(id)
-
-
-def build_rotation_packet(qw: float, qx: float, qy: float, qz: float, tracker_id: int):
-    # qw,qx,qy,qz: parts of a quaternion / trackerID: Tracker ID
-    buffer = b'\x00\x00\x00\x11'  # packet 17 header
-    buffer += struct.pack('>Q', PACKET_COUNTER)  # packet counter
-    # tracker id (shown as IMU Tracker #x in SlimeVR)
-    buffer += struct.pack('B', tracker_id)
-    buffer += struct.pack('B', 1)  # data type (use is unknown)
-    buffer += struct.pack('>ffff', qx, -qz, qy, qw)  # quaternion as x,z,y,w
-    # calibration info (seems to not be used by SlimeVR currently)
-    buffer += struct.pack('B', 0)
-    return buffer
-
-
-# mac_addrs: Table of mac addresses. Just used to get number of trackers
-def send_all_imus(mac_addrs):
-    global TPS, PACKET_COUNTER
-    while True:
-        for z in range(TPS):
-            for i in range(len(mac_addrs)):
-                sensor = globals()['sensor' + str(i) + 'data']
-                rot = build_rotation_packet(
-                    sensor.qw, sensor.qx, sensor.qy, sensor.qz, i)
-                sock.sendto(rot, (SLIME_IP, SLIME_PORT))
-                PACKET_COUNTER += 1
-                # Accel is not ready yet
-                # accel = build_accel_packet(sensor.ax, sensor.ay, sensor.az, i)
-                # sock.sendto(accel, (SLIME_IP, SLIME_PORT))
-                # PACKET_COUNTER += 1
-            # time.sleep(1 / TPS)
-
-
-def update_imu_quat(id, qx, qy, qz, qw):
-    global TPS, PACKET_COUNTER
-    try:
-        rot = build_rotation_packet(qw, qx, qy, qz, id)
-        sock.sendto(rot, (SLIME_IP, SLIME_PORT))
-        PACKET_COUNTER += 1
-    except ValueError:
+            now = time.monotonic()
+            if now - last_report >= 10:
+                if state["frames"] == 0 and not warned_no_pose:
+                    log("Rebocap から姿勢データが来ていません。Rebocap でキャリブレーションしてください")
+                    warned_no_pose = True
+                elif state["frames"]:
+                    log(f"受信 {state['frames'] / (now - last_report):.0f} fps"
+                        + ("" if slime.connected.is_set() else "（SlimeVR 未接続のため転送待ち）"))
+                    warned_no_pose = False
+                state["frames"] = 0
+                last_report = now
+            time.sleep(1)
+    except KeyboardInterrupt:
         pass
+    finally:
+        if sdk is not None:
+            sdk.close()
 
-# Main
-console = Console()
-console.print(" ___       _          ___  _  _             \n\
-| _ \ ___ | |__  ___ / __|| |(_) _ __   ___ \n\
-|   // -_)|  _ \/ _ \\\__ \| || || '  \ / -_)\n\
-|_|_\\\___||____/\___/|___/|_||_||_|_|_|\___|  v" + VERSION + "\n\
-")
-console.print("关于节点数目的使用说明：\n\
-· 6  点：胸部 + 髋部 + 大腿 + 小腿 \n\
-· 8  点：胸 + 腰 + 大腿 + 小腿 + 脚 \n\
-· 10 点：胸 + 腰 + 大腿 + 小腿 + 脚 + 大臂 \n\
-· 12 点：胸 + 腰 + 大腿 + 小腿 + 脚 + 大臂 + 小臂 \n\
-· 15 点：全身\n")
 
-try:
-    REBOCAP_COUNT = inputimeout(
-        "想要以几点动捕的形式运行呢？如无输入，将在 10 秒后以 8 点模式运行（请输入 6 / 8 / 10 / 12 / 15）: ", 10)
-except TimeoutOccurred:
-    REBOCAP_COUNT = 8
-
-# 连接 Rebocap
-init_rebocap_ws()
-
-# Connected To SlimeVR Server
-handshake = build_handshake()
-sock.sendto(handshake, (SLIME_IP, SLIME_PORT))
-PACKET_COUNTER += 1
-console.print("成功连接到 SlimeVR 服务器!")
-time.sleep(0.1)
-
-# Add additional IMUs. SlimeVR only supports one "real" tracker per IP so the workaround is to make all the
-# trackers appear as extensions of the first tracker.
-if int(REBOCAP_COUNT) in (6, 8, 10, 12, 15):
-    imus = CONFIG['imus'][str(REBOCAP_COUNT)]
-    add_imus(imus)
-    console.print("Add IMUs: " + str(imus))
-else:
-    console.print("目前只支持 6 / 8 / 10 / 12 / 15 点哦！")
-    exit()
-
-time.sleep(.5)
-ALL_CONNECTED = True
-
-console.print("已开启追踪！如果想要停止 ReboSlime, 多按几次 Ctrl-C 即可。")
-
-try:
-    # TODO: 优雅地等待
-    time.sleep(1000000)
-except KeyboardInterrupt:
-    sdk.close()
+if __name__ == "__main__":
+    main()
