@@ -134,7 +134,9 @@ def main():
     last_report = time.monotonic()
     warned_no_pose = False
     try:
+        rebocap_warned = False
         while True:
+            slime.ensure_connected()
             if sdk is None:
                 sdk = rebocap_ws_sdk.RebocapWsSdk(rebocap_ws_sdk.CoordinateType.UnityCoordinate,
                                                   use_global_rotation=True)
@@ -144,12 +146,15 @@ def main():
                 ret = sdk.open(args.rebocap_port, host=args.rebocap_host, name="reboslime", uid=0)
                 if ret != 0:
                     msg = {1: "接続状態エラー", 2: "接続失敗（Rebocap は起動している？）", 3: "認証失敗"}.get(ret, ret)
-                    log(f"Rebocap に接続できません: {msg}。3秒後に再試行します")
+                    if not rebocap_warned:
+                        log(f"Rebocap に接続できません: {msg}。待機して再試行します")
+                        rebocap_warned = True
                     sdk.close()
                     sdk = None
                     time.sleep(3)
                     continue
                 log(f"Rebocap に接続しました（{args.rebocap_host}:{args.rebocap_port}）")
+                rebocap_warned = False
                 last_report = time.monotonic()
                 warned_no_pose = False
 
@@ -159,8 +164,6 @@ def main():
                 sdk = None
                 time.sleep(1)
                 continue
-
-            slime.ensure_connected()
 
             now = time.monotonic()
             if now - last_report >= 10:
