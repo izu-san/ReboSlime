@@ -42,6 +42,18 @@ JOINT_TO_POSITION = {
 }
 
 
+# Joints that Rebocap interpolates rather than measures (no physical tracker).
+VIRTUAL_JOINTS = {3}  # Spine1
+
+# How Rebocap quaternions are mapped into the SlimeVR firmware frame (right-handed, Z up).
+#   blender: ask the SDK for Blender coordinates (right-handed, Z up) and pass through.
+#   legacy:  upstream ReboSlime mapping from Unity coordinates (x, -z, -y, w).
+AXIS_MODES = {
+    "blender": (rebocap_ws_sdk.CoordinateType.BlenderCoordinate, lambda x, y, z, w: (x, y, z, w)),
+    "legacy": (rebocap_ws_sdk.CoordinateType.UnityCoordinate, lambda x, y, z, w: (x, -z, -y, w)),
+}
+
+
 def log(*a):
     print(time.strftime("[%H:%M:%S]"), *a, flush=True)
 
@@ -124,15 +136,21 @@ def main():
     ap = argparse.ArgumentParser(description="Rebocap -> SlimeVR bridge")
     ap.add_argument("-n", "--points", default="8", choices=sorted(CONFIG["imus"], key=int),
                     help="Rebocap の装着点数（既定: 8）")
+    ap.add_argument("--axis", choices=sorted(AXIS_MODES), default="blender",
+                    help="座標変換（既定: blender。legacy は上流 ReboSlime と同じ変換）")
+    ap.add_argument("--no-virtual", action="store_true",
+                    help="Rebocap が補間しただけの関節（Spine1=腰の中間点）を送らない")
     ap.add_argument("--rebocap-host", default="127.0.0.1")
     ap.add_argument("--rebocap-port", type=int, default=7690)
     ap.add_argument("--slime-host", default=CONFIG["slime_ip"])
     ap.add_argument("--slime-port", type=int, default=CONFIG["slime_port"])
     args = ap.parse_args()
 
-    ids = CONFIG["imus"][args.points]
+    ids = [i for i in CONFIG["imus"][args.points] if not (args.no_virtual and i in VIRTUAL_JOINTS)]
+    coord_type, convert = AXIS_MODES[args.axis]
     names = [rebocap_ws_sdk.REBOCAP_JOINT_NAMES[i] for i in ids]
-    log(f"ReboSlime v{VERSION} (Linux)  {args.points} 点モード: " + ", ".join(f"{i}={n}" for i, n in zip(ids, names)))
+    log(f"ReboSlime v{VERSION} (Linux)  {args.points} 点モード / 座標 {args.axis}: "
+        + ", ".join(f"{i}={n}" for i, n in zip(ids, names)))
 
     slime = SlimeLink(args.slime_host, args.slime_port, ids)
     state = {"closed": threading.Event(), "frames": 0}
@@ -142,9 +160,7 @@ def main():
         if not slime.connected.is_set():
             return
         for i in ids:
-            x, y, z, w = pose24[i]
-            # Same axis mapping as upstream ReboSlime (Unity coords -> SlimeVR).
-            slime.rotation(i, x, -z, -y, w)
+            slime.rotation(i, *convert(*pose24[i]))
 
     def on_close(sdk):
         state["closed"].set()
@@ -157,8 +173,7 @@ def main():
         while True:
             slime.ensure_connected()
             if sdk is None:
-                sdk = rebocap_ws_sdk.RebocapWsSdk(rebocap_ws_sdk.CoordinateType.UnityCoordinate,
-                                                  use_global_rotation=True)
+                sdk = rebocap_ws_sdk.RebocapWsSdk(coord_type, use_global_rotation=True)
                 sdk.set_pose_msg_callback(on_pose)
                 sdk.set_exception_close_callback(on_close)
                 state["closed"].clear()
