@@ -25,6 +25,22 @@ VERSION = CONFIG["version"]
 FW_STRING = "ReboSlime"
 MAC = b"RBSLM1"
 
+# Rebocap/SMPL joint index -> SlimeVR TrackerPosition id (sent as the default body
+# assignment so SlimeVR assigns trackers automatically).
+JOINT_TO_POSITION = {
+    0: 6,    # Pelvis     -> HIP
+    3: 5,    # Spine1     -> WAIST
+    6: 4,    # Spine2     -> CHEST
+    9: 3,    # Spine3     -> UPPER_CHEST
+    1: 7, 2: 8,      # L/R_Hip   -> L/R upper leg
+    4: 9, 5: 10,     # L/R_Knee  -> L/R lower leg
+    7: 11, 8: 12,    # L/R_Ankle -> L/R foot
+    13: 19, 14: 20,  # L/R_Collar   -> L/R shoulder
+    16: 15, 17: 16,  # L/R_Shoulder -> L/R upper arm
+    18: 13, 19: 14,  # L/R_Elbow    -> L/R lower arm
+    20: 17, 21: 18,  # L/R_Wrist    -> L/R hand
+}
+
 
 def log(*a):
     print(time.strftime("[%H:%M:%S]"), *a, flush=True)
@@ -54,7 +70,8 @@ class SlimeLink:
                 pass
 
     def handshake(self):
-        p = struct.pack(">IIIIIII", 0, 0, 0, 0, 0, 0, 0)  # board, imu, mcu, imu info x3, build
+        # board, imu, mcu, imu info x3, protocol build (>= 9: sensors are announced by packet 15)
+        p = struct.pack(">IIIIIII", 0, 0, 0, 0, 0, 0, 19)
         fw = FW_STRING.encode()
         p += struct.pack("B", len(fw)) + fw + MAC
         self._send(3, p)
@@ -62,7 +79,9 @@ class SlimeLink:
     def add_sensors(self):
         for sid in self.ids:
             for _ in range(3):  # UDP: resend to be safe
-                self._send(15, struct.pack("BBB", sid, 1, 0))  # id, status 1=OK, type
+                # id, status 1=OK, imu type, sensor config, rest-calibrated, position, data type
+                self._send(15, struct.pack(">BBBHBBB", sid, 1, 0, 0, 1,
+                                           JOINT_TO_POSITION.get(sid, 0), 0))
 
     def rotation(self, sid, qx, qy, qz, qw):
         self._send(17, struct.pack(">BBffffB", sid, 1, qx, qy, qz, qw, 0))
