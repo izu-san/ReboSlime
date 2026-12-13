@@ -144,8 +144,8 @@ def main():
     ap = argparse.ArgumentParser(description="Rebocap -> SlimeVR bridge")
     ap.add_argument("-n", "--points", default="8", choices=sorted(CONFIG["imus"], key=int),
                     help="Rebocap の装着点数（既定: 8）")
-    ap.add_argument("--axis", choices=sorted(AXIS_MODES), default="blender-raw",
-                    help="座標変換（既定: blender-raw。legacy は上流 ReboSlime と同じ変換）")
+    ap.add_argument("--axis", choices=sorted(AXIS_MODES), default="blender-mx",
+                    help="座標変換（既定: blender-mx。legacy は上流 ReboSlime と同じ変換）")
     ap.add_argument("--no-virtual", action="store_true",
                     help="Rebocap が補間しただけの関節（Spine1=腰の中間点）を送らない")
     ap.add_argument("--rebocap-host", default="127.0.0.1")
