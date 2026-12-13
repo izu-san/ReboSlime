@@ -177,7 +177,7 @@ def main():
                 sdk.set_pose_msg_callback(on_pose)
                 sdk.set_exception_close_callback(on_close)
                 state["closed"].clear()
-                ret = sdk.open(args.rebocap_port, host=args.rebocap_host, name="reboslime", uid=0)
+                ret = sdk.open(args.rebocap_port, host=args.rebocap_host, name="reborn_app", uid=0)  # Rebocap rejects other client names (auth error 3)
                 if ret != 0:
                     msg = {1: "接続状態エラー", 2: "接続失敗（Rebocap は起動している？）", 3: "認証失敗"}.get(ret, ret)
                     if not rebocap_warned:
