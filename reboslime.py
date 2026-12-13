@@ -46,14 +46,18 @@ JOINT_TO_POSITION = {
 VIRTUAL_JOINTS = {3}  # Spine1
 
 # How Rebocap quaternions are mapped into the SlimeVR firmware frame (right-handed, Z up).
-#   blender:     Blender coordinates (right-handed, Z up) with the Z part negated. Plain
-#                pass-through ("blender-raw") turned out to twist the torso the wrong way
-#                round in a live test (2026-12-13) while pitch was fine.
-#   blender-raw: Blender coordinates passed through unchanged (yaw reversed).
-#   legacy:      upstream ReboSlime mapping from Unity coordinates (x, -z, -y, w).
+# All "blender*" modes ask the SDK for Blender coordinates (right-handed, Z up).
+# Live test 2026-12-13: blender-raw had both twist (yaw) and leg swing (pitch) reversed,
+# which points at Rebocap's global rotation being the inverse of what SlimeVR expects,
+# so the default sends the conjugate. The -mx/-my variants are proper mirror-frame
+# changes kept for A/B testing if roll turns out wrong.
+_BL = rebocap_ws_sdk.CoordinateType.BlenderCoordinate
 AXIS_MODES = {
-    "blender": (rebocap_ws_sdk.CoordinateType.BlenderCoordinate, lambda x, y, z, w: (x, y, -z, w)),
-    "blender-raw": (rebocap_ws_sdk.CoordinateType.BlenderCoordinate, lambda x, y, z, w: (x, y, z, w)),
+    "blender": (_BL, lambda x, y, z, w: (-x, -y, -z, w)),
+    "blender-raw": (_BL, lambda x, y, z, w: (x, y, z, w)),
+    "blender-mx": (_BL, lambda x, y, z, w: (x, -y, -z, w)),
+    "blender-my": (_BL, lambda x, y, z, w: (-x, y, -z, w)),
+    # upstream ReboSlime mapping from Unity coordinates
     "legacy": (rebocap_ws_sdk.CoordinateType.UnityCoordinate, lambda x, y, z, w: (x, -z, -y, w)),
 }
 
