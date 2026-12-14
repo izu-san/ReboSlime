@@ -51,7 +51,7 @@ Rebocap トラッカー ─▶ Rebocap (Linux Preview) ─WS :7690─▶ ReboSli
 ## インストール
 
 ```bash
-git clone -b linux https://github.com/<you>/ReboSlime.git
+git clone -b linux https://github.com/izu-san/ReboSlime.git
 cd ReboSlime
 ./fetch-sdk.sh   # 公式の Linux 版 Python SDK を vendor/ にダウンロードします
 ```
