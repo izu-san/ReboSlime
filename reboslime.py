@@ -47,10 +47,9 @@ VIRTUAL_JOINTS = {3}  # Spine1
 
 # How Rebocap quaternions are mapped into the SlimeVR firmware frame (right-handed, Z up).
 # All "blender*" modes ask the SDK for Blender coordinates (right-handed, Z up).
-# Live test 2026-12-13: blender-raw had both twist (yaw) and leg swing (pitch) reversed,
-# which points at Rebocap's global rotation being the inverse of what SlimeVR expects,
-# so the default sends the conjugate. The -mx/-my variants are proper mirror-frame
-# changes kept for A/B testing if roll turns out wrong.
+# Rebocap's data arrives mirrored (a left twist is a rotation about -Z), so the default
+# blender-mx flips Y and Z. Verified live with SlimeVR mounting fixed to Front.
+# The other modes are kept for comparison.
 _BL = rebocap_ws_sdk.CoordinateType.BlenderCoordinate
 AXIS_MODES = {
     "blender": (_BL, lambda x, y, z, w: (-x, -y, -z, w)),
